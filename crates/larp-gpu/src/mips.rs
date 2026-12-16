@@ -2737,10 +2737,20 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
 // (`object_asked`: the object has the texture itself) and its upload has
 // gone. Textures of several planes are left where they are.
 //
-// By default, submit places textures under pressure, outside the handles
-// lock. LARP_COMPACT_TEXTURES=worker tests background placement under the
-// same pressure policy. Both publish on submit. 0 disables compaction,
-// and always forces fragmentation checks even without pressure.
+// By default a background worker places textures under pressure, outside
+// the handles lock, and submit publishes them; on a card whose budget is at
+// most `SMALL_CARD_BUDGET` the default does not compact at all (below).
+// LARP_COMPACT_TEXTURES=worker asks for the worker on any card, 1 or sync
+// for placement on submit, always forces fragmentation checks even without
+// pressure, and 0 disables compaction.
+//
+// On an 8 GB card (a budget of about 6.8 GB) a time skip such as sleeping
+// unloads the city with the card just below its target: compaction moved
+// about a thousand textures in half a minute and the texture heaps shrank by
+// about 240 MiB, to grow back near the budget on waking. From then on frames
+// waited 50 ms and more on the GPU many times a minute until a restart.
+// Pausing compaction once the card was over target left those waits; with
+// compaction off there were none, even past the budget (#3541).
 
 /// The most bytes and textures moved at one look under VRAM pressure.
 const COMPACT_MOST_BYTES: u64 = 32 << 20;
@@ -2756,6 +2766,9 @@ const SPARSE_MILLI: u64 = 500;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
 
+/// A budget at or below this (8 GB cards) gets no compaction by default.
+const SMALL_CARD_BUDGET: u64 = 8 << 30;
+
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -2766,6 +2779,9 @@ enum CompactionMode {
     UnderPressure,
     Always,
     Worker,
+    /// The default: [`CompactionMode::Worker`] past `SMALL_CARD_BUDGET`,
+    /// none at or below it.
+    Auto,
 }
 
 fn compaction_mode(value: Option<&str>) -> CompactionMode {
@@ -2776,8 +2792,14 @@ fn compaction_mode(value: Option<&str>) -> CompactionMode {
         Some(v) if v.eq_ignore_ascii_case("sync") => CompactionMode::UnderPressure,
         Some(v) if v.eq_ignore_ascii_case("always") => CompactionMode::Always,
         Some(v) if v.eq_ignore_ascii_case("worker") => CompactionMode::Worker,
-        _ => CompactionMode::Worker,
+        _ => CompactionMode::Auto,
     }
+}
+
+/// Whether the default mode leaves a card of `budget` bytes uncompacted.
+/// An unknown budget (0) is not judged small.
+fn small_card(mode: CompactionMode, budget: u64) -> bool {
+    mode == CompactionMode::Auto && budget != 0 && budget <= SMALL_CARD_BUDGET
 }
 
 /// The subresources of a texture of `desc` with one plane; none for a format
@@ -2844,12 +2866,25 @@ fn movable_pools(pooled: u64, taken: u64, block: u64, destination_free: u64, ove
 /// Heap statistics take allocator locks. Check pressure first and sample
 /// fragmentation without holding up streaming workers on the handles lock.
 fn sparse_heaps() -> Option<SparseHeaps> {
-    let always = match current_compaction_mode() {
+    let mode = current_compaction_mode();
+    let always = match mode {
         CompactionMode::Off => return None,
-        CompactionMode::UnderPressure | CompactionMode::Worker => false,
+        CompactionMode::UnderPressure | CompactionMode::Worker | CompactionMode::Auto => false,
         CompactionMode::Always => true,
     };
     let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
+    if let Some((f, _)) = figures
+        && small_card(mode, f.budget)
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                budget_mb = f.budget >> 20,
+                "texture compaction: off by default on a card of this budget (LARP_COMPACT_TEXTURES=worker turns it on)"
+            );
+        });
+        return None;
+    }
     let card_over = compaction_pressure(figures, always)?;
     let (ids, free) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS)?;
     if ids.is_empty() || free == 0 {
@@ -4318,7 +4353,10 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, try_trim};
+    use super::{
+        AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, small_card,
+        try_trim,
+    };
     use crate::cardmem::{Figures, compaction_threshold_for};
 
     #[test]
@@ -4336,10 +4374,9 @@ mod kept_limit_tests {
 
     #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {
-        assert_eq!(compaction_mode(None), CompactionMode::Worker);
-        for value in [" WoRkEr ", "unknown"] {
-            assert_eq!(compaction_mode(Some(value)), CompactionMode::Worker);
-        }
+        assert_eq!(compaction_mode(None), CompactionMode::Auto);
+        assert_eq!(compaction_mode(Some("unknown")), CompactionMode::Auto);
+        assert_eq!(compaction_mode(Some(" WoRkEr ")), CompactionMode::Worker);
         for value in ["1", " SyNc "] {
             assert_eq!(compaction_mode(Some(value)), CompactionMode::UnderPressure);
         }
@@ -4357,6 +4394,21 @@ mod kept_limit_tests {
         assert_eq!(compaction_pressure(Some((f, threshold)), true), Some(false));
         let busy = Figures { used: 13 << 30, ..f };
         assert_eq!(compaction_pressure(Some((busy, threshold)), false), Some(false));
+    }
+
+    #[test]
+    fn the_default_leaves_small_cards_uncompacted_unless_asked() {
+        const GIB: u64 = 1 << 30;
+        // An 8 GB card's budget (#3541), and the limit itself.
+        for budget in [6804 << 20, 8 * GIB] {
+            assert!(small_card(CompactionMode::Auto, budget));
+            for asked in [CompactionMode::Worker, CompactionMode::UnderPressure, CompactionMode::Always] {
+                assert!(!small_card(asked, budget));
+            }
+        }
+        // A 10 GB card's budget, and a budget not known yet.
+        assert!(!small_card(CompactionMode::Auto, 9 * GIB + (300 << 20)));
+        assert!(!small_card(CompactionMode::Auto, 0));
     }
 
     #[test]

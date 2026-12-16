@@ -67,7 +67,7 @@ pub(super) fn submit(frame: u64) {
     if !publish_ready(&READY, &MIPS) {
         return;
     }
-    if mode == CompactionMode::Worker {
+    if matches!(mode, CompactionMode::Worker | CompactionMode::Auto) {
         let worker = WORKER.get_or_init(|| {
             let lowered = std::sync::Once::new();
             Ahead::start("larp-mip-compaction", 1, move |()| {
